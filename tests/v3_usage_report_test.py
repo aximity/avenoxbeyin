@@ -524,6 +524,58 @@ class HermesUsageReport(unittest.TestCase):
                          {'notes/örnek.md', 'notes/başka.md'})
         self.assertIn('notes/örnek.md', self.cli('--hermes-state', str(self.state), '--names', '--human').decode('utf-8'))
 
+    def test_hermes_gateway_prefix_with_appended_beyin_context(self):
+        db = self.open_fixture()
+        prompt = 'Sentetik soru'
+        live = '[Yoğunluk notu]\n[Kanal notu]\n\n' + prompt
+        context = JSON_PREFIX + line({'records': [{'source': 'notes/örnek.md'}]})
+        self.message(db, 'user', content=prompt, api_content=live + '\n\n' + context)
+        db.commit()
+
+        data = self.hermes('--names')
+        self.assertEqual([item['source'] for item in data['names']['suggested']], ['notes/örnek.md'])
+        self.assertEqual(data['by_source']['telegram']['suggested'], 1)
+        self.assertEqual(data['skipped'], 0)
+
+    def test_hermes_gateway_prefix_without_appended_context(self):
+        db = self.open_fixture()
+        prompt = 'Evet'
+        self.message(db, 'user', content=prompt, api_content=prompt)
+        self.message(db, 'user', content=prompt, api_content='[Evet notu]\n[Kanal notu]\n\n' + prompt)
+        quoted = JSON_PREFIX + line({'records': [{'source': 'notes/sahte.md'}]})
+        live = '[Sentetik ağ geçidi notu]\n\n' + prompt + '\n\n' + quoted + '\n\n' + prompt
+        self.message(db, 'user', content=prompt, api_content=live)
+        self.message(db, 'user', content=prompt, api_content=live + '\n\n[Sentetik bellek bloğu]')
+        db.commit()
+
+        data = self.hermes()
+        self.assertEqual(data['suggested'], 0)
+        self.assertEqual(data['skipped'], 0)
+
+    def test_hermes_gateway_prefix_repeated_prompt_uses_the_live_boundary(self):
+        db = self.open_fixture()
+        prompt = 'Evet'
+        quoted = JSON_PREFIX + line({'records': [{'source': 'notes/sahte.md'}]})
+        live = '[Sentetik ağ geçidi notu]\n\n' + prompt + '\n\n' + quoted + '\n\n' + prompt
+        context = JSON_PREFIX + line({'records': [{'source': 'notes/gerçek.md'}]})
+        self.message(db, 'user', content=prompt, api_content=live + '\n\n' + context)
+        db.commit()
+
+        data = self.hermes('--names')
+        self.assertEqual([item['source'] for item in data['names']['suggested']], ['notes/gerçek.md'])
+        self.assertEqual(data['skipped'], 0)
+
+    def test_hermes_skips_sidecars_without_a_clean_message_boundary(self):
+        db = self.open_fixture()
+        context = JSON_PREFIX + line({'records': [{'source': 'notes/sahte.md'}]})
+        self.message(db, 'user', content='', api_content='\n\n' + context)
+        self.message(db, 'user', content='Evet', api_content='[Evet]\n[Kanal notu]\n\n' + context)
+        db.commit()
+
+        data = self.hermes()
+        self.assertEqual(data['suggested'], 0)
+        self.assertEqual(data['skipped'], 2)
+
     def test_hermes_telegram_opened_unopened_and_unsuggested(self):
         db = self.open_fixture()
         self.suggest(db, 'notes/örnek.md', 'notes/örnek.md')

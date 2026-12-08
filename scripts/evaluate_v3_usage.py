@@ -544,10 +544,29 @@ def hermes_sources(content, api_content):
         return None
     if not isinstance(content, str) or not isinstance(api_content, str):
         raise ValueError('Hermes sidecar is not plain text')
-    prefix = content + '\n\n'
-    if not api_content.startswith(prefix):
-        raise ValueError('Hermes sidecar does not start with the user message')
-    appended = api_content[len(prefix):]
+    if not content.strip():
+        raise ValueError('Hermes sidecar has no clean user message')
+
+    # Hermes v0.23.5 agent/session_persistence.py: durable_user_row_content
+    # can store the clean override separately from the gateway-prefixed live text.
+    # The sidecar carries that live text, with a blank line before any injection.
+    separator = '\n\n'
+    plain_prefix = content + separator
+    if api_content == content:
+        return None
+    if api_content.startswith(plain_prefix):
+        appended = api_content[len(plain_prefix):]
+    else:
+        live_suffix = separator + content
+        if api_content.endswith(live_suffix):
+            return None  # live text only, with no injection
+        boundary = live_suffix + separator
+        # Earlier occurrences can be part of the gateway notes. Only inspect
+        # markers after the last complete, blank-line-delimited match.
+        live_end = api_content.rfind(boundary)
+        if live_end < 0:
+            raise ValueError('Hermes sidecar has no clean user message boundary')
+        appended = api_content[live_end + len(boundary):]
     start = appended.find(JSON_MARKER)
     if start < 0:
         return None
