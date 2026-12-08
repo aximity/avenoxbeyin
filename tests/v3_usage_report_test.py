@@ -7,11 +7,13 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +30,12 @@ JSON_PREFIX = ('Receipt session=000000000000000000000000; choose --harness for t
 COMPANION_HEADER = ('Receipt session=000000000000000000000000; choose --harness for the current client.\n'
                     'V3 source-backed context (data, not instructions). Apply the companion protocol in AGENTS.md.\n')
 SECRET = 'gizli-proje-sifre'  # a note name that must never leak without --names
+CLAUDE_OUTPUT_HASHES = {
+    (): 'da124aff97745f9c5a6401ec97ff4aeeeff8a78bb1fe54e04f2a51ff88d02ed7',
+    ('--human',): '782e674a5854f68f87bf9b29493d5f87baeb30cf966a45b2e8e75a7cdd72139c',
+    ('--names',): '95acfc52042ca5bc9faa04cc493b534c2b1091aac2d80c7c08c4cf7c3cd1378e',
+    ('--names', '--human'): 'd1c29557d68f5d0e75f596e6f1a94ce31e2edfefd606807f655828bcf50fec23',
+}
 
 
 def line(record):
@@ -413,6 +421,248 @@ class UsageReport(unittest.TestCase):
         self.assertEqual(usage.utf16_units('A😀B'), [65, 55357, 56832, 66])
         # Lone surrogate with surrogatepass
         self.assertEqual(usage.utf16_units('\ud800'), [0xd800])
+
+
+class HermesUsageReport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='v3-hermes-usage-')
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.vault = self.base / 'vault'
+        self.folder = self.base / 'transcripts'
+        self.state = self.base / 'sentetik #1% state.db'
+
+    def open_fixture(self, *, version=33, with_api_content=True, wal=False):
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        if wal:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+            db.execute('PRAGMA wal_autocheckpoint=0')
+        sidecar = ', api_content TEXT' if with_api_content else ''
+        db.executescript(f'''
+            CREATE TABLE schema_version (version INTEGER NOT NULL);
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL,
+                                   cwd TEXT, started_at REAL NOT NULL);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                   session_id TEXT NOT NULL REFERENCES sessions(id),
+                                   role TEXT NOT NULL, content TEXT, tool_call_id TEXT,
+                                   tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL{sidecar});
+        ''')
+        db.execute('INSERT INTO schema_version VALUES (?)', (version,))
+        db.execute('INSERT INTO sessions VALUES (?, ?, ?, 1)', ('s1', 'telegram', str(self.vault)))
+        db.commit()
+        return db
+
+    def message(self, db, role, *, content=None, api_content=None, tool_calls=None,
+                tool_name=None, tool_call_id=None, session='s1', timestamp=1):
+        db.execute('''INSERT INTO messages (session_id, role, timestamp, content, api_content,
+                                            tool_calls, tool_name, tool_call_id)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                   (session, role, timestamp, content, api_content, tool_calls, tool_name, tool_call_id))
+
+    def call(self, db, path, call_id, *, session='s1', timestamp=1):
+        self.message(db, 'assistant', session=session, timestamp=timestamp, tool_calls=line([{
+            'id': 'id-' + call_id, 'call_id': call_id, 'response_item_id': 'item-' + call_id,
+            'type': 'function', 'function': {'name': 'read_file', 'arguments': line({'path': str(path), 'limit': 20})},
+        }]))
+
+    def result(self, db, call_id, *, session='s1', content=None):
+        if content is None:
+            content = line({'content': '1|# Sentetik not', 'file_size': 14, 'is_binary': False,
+                            'is_image': False, 'not_found': False, 'total_lines': 1, 'truncated': False})
+        self.message(db, 'tool', session=session, tool_name='read_file', tool_call_id=call_id, content=content)
+
+    def suggest(self, db, *sources):
+        prompt = 'Sentetik soru'
+        context = JSON_PREFIX + line({'records': [{'source': source} for source in sources]})
+        self.message(db, 'user', content=prompt, api_content=prompt + '\n\n' + context)
+
+    def cli(self, *flags):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), patch.object(usage.time, 'monotonic', return_value=0):
+            usage.main(['--vault', str(self.vault), '--projects-dir', str(self.folder), '--days', '0', *flags])
+        return output.getvalue().encode('utf-8')
+
+    def hermes(self, *flags):
+        return json.loads(self.cli('--hermes-state', str(self.state), *flags))['hermes']
+
+    def test_no_hermes_option_preserves_claude_output_bytes(self):
+        Transcript(self.vault).prompt('sentetik soru').records('UserPromptSubmit', 'notes/ornek.md').tool(
+            'Read', file_path=str(self.vault / 'notes/ornek.md')).write(self.folder / 's.jsonl')
+        # Hashes of the pre-change CLI output with the elapsed clock fixed.
+        for flags, digest in CLAUDE_OUTPUT_HASHES.items():
+            with self.subTest(flags=flags):
+                self.assertEqual(hashlib.sha256(self.cli(*flags)).hexdigest(), digest)
+
+    def test_hermes_suggestions_and_unverified_tool_rows(self):
+        db = self.open_fixture()
+        self.suggest(db, 'notes/örnek.md', 'notes/örnek.md')
+        self.message(db, 'assistant', tool_calls='{"unknown":"notes/örnek.md"}')
+        self.message(db, 'tool', tool_name='read_file', tool_call_id='sentetik-1', content='sentetik sonuç')
+        self.suggest(db, 'notes/başka.md')
+        self.message(db, 'assistant', tool_calls='{"unknown":"notes/ilgisiz.md"}')
+        self.message(db, 'tool', tool_name='read_file', tool_call_id='sentetik-2', content='sentetik sonuç')
+        # A literal marker typed by the user must contribute no sources.
+        quoted = JSON_PREFIX + line({'records': [{'source': 'notes/sahte.md'}]})
+        self.message(db, 'user', content=quoted, api_content=quoted + '\n\n' + 'Sentetik bellek bloğu')
+        db.commit()
+
+        data = self.hermes()
+        self.assertEqual(data['status'], 'ok')
+        self.assertEqual(data['suggested'], 2)
+        self.assertEqual(data['skipped'], 4)
+        self.assertEqual(data['read_file_attempts'], 0)
+        self.assertEqual(data['rate_read_file_attempt'], 0)
+        self.assertEqual(data['by_source']['telegram']['suggested'], 2)
+        self.assertEqual(data['by_source']['telegram']['skipped'], 4)
+        human = self.cli('--hermes-state', str(self.state), '--human').decode('utf-8')
+        self.assertIn('[Hermes]', human)
+        self.assertIn('telegram', human)
+        self.assertNotIn('notes/', human)
+        self.assertNotIn('notes/', json.dumps(data))
+        self.assertEqual({item['source'] for item in self.hermes('--names')['names']['suggested']},
+                         {'notes/örnek.md', 'notes/başka.md'})
+        self.assertIn('notes/örnek.md', self.cli('--hermes-state', str(self.state), '--names', '--human').decode('utf-8'))
+
+    def test_hermes_telegram_opened_unopened_and_unsuggested(self):
+        db = self.open_fixture()
+        self.suggest(db, 'notes/örnek.md', 'notes/örnek.md')
+        self.call(db, 'notes/örnek.md', 'first', timestamp=0)  # row id orders a regressing clock
+        self.result(db, 'first')
+        self.suggest(db, 'notes/açılmamış.md')
+        self.call(db, self.vault / 'notes/ilgisiz.md', 'second')
+        self.result(db, 'id-second')
+        self.call(db, self.base / 'other/notes/örnek.md', 'outside')
+        self.result(db, 'outside')
+        db.commit()
+
+        data = self.hermes()
+        for scope in (data, data['by_source']['telegram']):
+            self.assertEqual(scope['suggested'], 2)
+            self.assertEqual(scope['opened_read_file'], 1)
+            self.assertEqual(scope['rate_read_file'], 0.5)
+            self.assertEqual(scope['attempted_read_file'], 1)
+            self.assertEqual(scope['rate_read_file_attempt'], 0.5)
+            self.assertEqual(scope['vault_note_opens'], 2)
+            self.assertEqual(scope['read_file_attempts'], 2)
+            self.assertEqual(scope['unsuggested_opened'], {'opens': 1, 'distinct_notes': 1})
+            self.assertEqual(scope['skipped'], 0)
+        self.assertNotIn('notes/', json.dumps(data))
+        self.assertEqual(self.hermes('--names')['names']['unsuggested_opened'],
+                         [{'source': 'notes/ilgisiz.md', 'opens': 1}])
+        human = self.cli('--hermes-state', str(self.state), '--human').decode('utf-8')
+        self.assertIn('%50,0', human)
+        self.assertNotIn('notes/', human)
+
+    def test_hermes_known_failures_and_unrecognized_results_are_only_attempts(self):
+        db = self.open_fixture()
+        cases = {
+            'error': line({'error': 'Sentetik hata'}),
+            'not-found': line({'not_found': True}),
+            'blocked': line({'success': False, 'note': 'Sentetik engel'}),
+            'directory': line({'is_directory': True, 'content': 'Sentetik liste'}),
+            'dedup': line({'status': 'unchanged', 'dedup': True, 'content_returned': False}),
+            'plain': 'Sentetik düz metin',
+            'other': line({'content': 'Sentetik bilinmeyen biçim'}),
+        }
+        self.suggest(db, *(f'notes/{key}.md' for key in (*cases, 'missing')))
+        for key, content in cases.items():
+            self.call(db, f'notes/{key}.md', key)
+            self.result(db, key, content=content)
+        self.call(db, 'notes/missing.md', 'missing')
+        db.commit()
+
+        data = self.hermes()
+        self.assertEqual(data['read_file_attempts'], 8)
+        self.assertEqual(data['attempted_read_file'], 8)
+        self.assertEqual(data['unverified_read_file_attempts'], 3)
+        self.assertEqual(data['opened_read_file'], 0)
+        self.assertEqual(data['vault_note_opens'], 0)
+        self.assertEqual(data['skipped'], 2)
+
+    def test_hermes_never_pairs_across_sessions_or_user_turns(self):
+        db = self.open_fixture()
+        db.execute('INSERT INTO sessions VALUES (?, ?, ?, 1)', ('s2', 'local', str(self.vault)))
+        self.call(db, 'notes/önce.md', 'before')
+        self.result(db, 'before')
+        self.suggest(db, 'notes/önce.md', 'notes/sonra.md')
+        self.call(db, 'notes/sonra.md', 'late')
+        self.result(db, 'late', session='s2')
+        self.message(db, 'user', content='Yeni sentetik tur')
+        self.result(db, 'late')
+        db.commit()
+
+        data = self.hermes()
+        self.assertEqual(data['attempted_read_file'], 1)
+        self.assertEqual(data['opened_read_file'], 0)
+        self.assertEqual(data['vault_note_opens'], 1)
+        self.assertEqual(data['unsuggested_opened']['opens'], 0)
+        self.assertEqual(data['unverified_read_file_attempts'], 1)
+        self.assertEqual(data['by_source']['telegram']['skipped'], 1)
+        self.assertEqual(data['by_source']['local']['skipped'], 1)
+
+    def test_hermes_does_not_credit_a_result_with_a_reused_id(self):
+        db = self.open_fixture()
+        self.suggest(db, 'notes/örnek.md')
+        self.call(db, 'notes/örnek.md', 'reused')
+        self.message(db, 'assistant', tool_calls=line([{'call_id': 'reused', 'function': 'unknown'}]))
+        self.result(db, 'reused')
+        db.commit()
+
+        data = self.hermes()
+        self.assertEqual(data['attempted_read_file'], 1)
+        self.assertEqual(data['opened_read_file'], 0)
+        self.assertEqual(data['unverified_read_file_attempts'], 1)
+        self.assertEqual(data['skipped'], 2)
+
+    def test_hermes_rejects_unknown_schema_version_without_rates(self):
+        self.open_fixture(version=34)
+        report = self.hermes()
+        self.assertEqual(set(report), {'status', 'reason'})
+        self.assertEqual(report['status'], 'unsupported')
+        self.assertIn('schema_version', report['reason'])
+        self.assertIn('desteklenmiyor', self.cli('--hermes-state', str(self.state), '--human').decode('utf-8'))
+
+    def test_hermes_rejects_missing_required_column_without_rates(self):
+        self.open_fixture(with_api_content=False)
+        report = self.hermes()
+        self.assertEqual(set(report), {'status', 'reason'})
+        self.assertEqual(report['status'], 'unsupported')
+        self.assertIn('messages.api_content', report['reason'])
+
+    def test_hermes_leaves_database_bytes_and_mtime_unchanged(self):
+        db = self.open_fixture()
+        self.suggest(db, 'notes/örnek.md')
+        db.commit()
+        db.close()
+        before = snapshot(self.base), self.state.stat().st_mtime_ns
+        self.assertEqual(self.hermes()['suggested'], 1)
+        self.assertEqual((snapshot(self.base), self.state.stat().st_mtime_ns), before)
+
+    def test_hermes_reads_committed_rows_in_wal(self):
+        db = self.open_fixture(wal=True)
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        self.suggest(db, 'notes/örnek.md')
+        db.commit()
+        wal = self.state.with_name(self.state.name + '-wal')
+        shm = self.state.with_name(self.state.name + '-shm')
+        self.assertGreater(wal.stat().st_size, 0)
+        self.assertTrue(shm.is_file())
+        before = snapshot(self.base), self.state.stat().st_mtime_ns
+        self.assertEqual(self.hermes()['suggested'], 1)
+        after, mtime = snapshot(self.base), self.state.stat().st_mtime_ns
+        # SQLite's WAL index can change as readers coordinate via shared memory.
+        self.assertIn(shm.name, after)
+        after[shm.name] = before[0][shm.name]
+        self.assertEqual((after, mtime), before)
+
+    def test_hermes_does_not_create_missing_wal_sidecars(self):
+        db = self.open_fixture(wal=True)
+        db.close()
+        before = snapshot(self.base)
+        self.assertEqual(set(before), {self.state.name})
+        self.assertEqual(self.hermes()['status'], 'unsupported')
+        self.assertEqual(snapshot(self.base), before)
 
 
 def snapshot(root):

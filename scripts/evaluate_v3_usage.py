@@ -34,11 +34,13 @@ subagent transcripts are counted separately. Transcript records are an undocumen
 Code format: unrecognized records are skipped and counted, never guessed.
 
 Default output is counts and ratios only. Note paths appear only with --names.
+--hermes-state adds a separate report from a local Hermes SQLite database.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -160,6 +162,27 @@ def is_note(relative):
     return relative.lower().endswith('.md') and not any(part.startswith('.') for part in relative.split('/'))
 
 
+def parse_ranked_context(text, start):
+    """Read the JSON envelope after its marker and return ranked items and end offset."""
+    try:
+        data, end = json.JSONDecoder().raw_decode(text, start + len(JSON_MARKER))
+    except ValueError:
+        return None
+    records = data.get('records') if isinstance(data, dict) else None
+    if not isinstance(records, list):
+        return None
+    items, seen = [], set()
+    for record in records:
+        source = record.get('source') if isinstance(record, dict) else None
+        if not isinstance(source, str) or not source.strip():
+            return None
+        source = clean_source(source)
+        if source not in seen:
+            seen.add(source)
+            items.append(('ranked', source, len(seen)))
+    return items, end
+
+
 def parse_context(text):
     """Return injected items [(kind, source, detail)] or None when the V3 marker is not parseable.
 
@@ -167,22 +190,10 @@ def parse_context(text):
     """
     start = text.find(JSON_MARKER)
     if start >= 0:
-        try:
-            data, end = json.JSONDecoder().raw_decode(text, start + len(JSON_MARKER))
-        except ValueError:
+        parsed = parse_ranked_context(text, start)
+        if parsed is None:
             return None
-        records = data.get('records') if isinstance(data, dict) else None
-        if not isinstance(records, list):
-            return None
-        items, seen = [], set()
-        for record in records:
-            source = record.get('source') if isinstance(record, dict) else None
-            if not isinstance(source, str) or not source.strip():
-                return None
-            source = clean_source(source)
-            if source not in seen:
-                seen.add(source)
-                items.append(('ranked', source, len(seen)))
+        items, end = parsed
         receipt = RECEIPT.search(text, end)
         if receipt:
             items.append(('receipt', clean_source(receipt.group(1)), None))
@@ -516,6 +527,265 @@ def build(vault, projects_dir=None, days=14, names=False, now=None):
     }
 
 
+HERMES_RELEASE = 'v0.23.5 (a428f5344f77)'
+HERMES_SCHEMA_VERSION = 33
+HERMES_COLUMNS = {
+    'schema_version': {'version'},
+    'sessions': {'id', 'source', 'cwd'},
+    'messages': {'id', 'session_id', 'role', 'content', 'api_content', 'tool_calls', 'tool_name', 'tool_call_id'},
+}
+HERMES_COUNTS = ('suggested', 'opened_read_file', 'attempted_read_file', 'vault_note_opens',
+                 'read_file_attempts', 'unverified_read_file_attempts', 'skipped')
+
+
+def hermes_sources(content, api_content):
+    """Only the appended plain-text sidecar can carry the ranked Beyin envelope."""
+    if api_content is None:
+        return None
+    if not isinstance(content, str) or not isinstance(api_content, str):
+        raise ValueError('Hermes sidecar is not plain text')
+    prefix = content + '\n\n'
+    if not api_content.startswith(prefix):
+        raise ValueError('Hermes sidecar does not start with the user message')
+    appended = api_content[len(prefix):]
+    start = appended.find(JSON_MARKER)
+    if start < 0:
+        return None
+    if start and appended[start - 1] != '\n':
+        raise ValueError('Beyin marker is not at the start of a line')
+    parsed = parse_ranked_context(appended, start)
+    if parsed is None:
+        raise ValueError('Beyin envelope is malformed')
+    return [path for _, path, _ in parsed[0] if not ABSOLUTE.match(path) and is_note(path)]
+
+
+def hermes_json(text):
+    if isinstance(text, str):
+        try:
+            return json.loads(text)
+        except (ValueError, RecursionError):
+            pass
+    return None
+
+
+def hermes_read_result(content):
+    """True for a file-content result, False for a known non-open, None otherwise."""
+    result = hermes_json(content)
+    if not isinstance(result, dict):
+        return None
+    flags = ('is_directory', 'is_binary', 'is_image')
+    if ('error' in result or result.get('success') is False or result.get('not_found') is True
+            or any(result.get(flag) is True for flag in flags)
+            or (result.get('dedup') is True and result.get('content_returned') is False)):
+        return False
+    if (result.get('not_found') is False and isinstance(result.get('content'), str)
+            and all(result.get(flag, False) is False for flag in flags)
+            and result.get('content_returned') is not False):
+        return True
+    return None
+
+
+def hermes_read_path(arguments, cwd, roots):
+    params = hermes_json(arguments)
+    raw = params.get('path') if isinstance(params, dict) else None
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or '\x00' in raw:
+        raise ValueError('read_file path is missing or invalid')
+    if any(key in params and type(params[key]) is not int for key in ('offset', 'limit')):
+        raise ValueError('read_file pagination is not an integer')
+    path = slash(raw)
+    # A relative or home-relative path has no vault meaning without a known base.
+    if path.startswith('~') or (not ABSOLUTE.match(path) and (not cwd or re.match(r'^[A-Za-z]:', path))):
+        raise ValueError('read_file path has no known base')
+    relative = roots.relative(path, cwd, strict_posix=True)
+    return relative if relative is not None and is_note(relative) else None
+
+
+def hermes_index_calls(payload, row_id, cwd, roots, pending):
+    """Index both recorded provider IDs. Colliding aliases cannot prove a result's target."""
+    calls = hermes_json(payload)
+    if not isinstance(calls, list):
+        return [], True
+    paths, skipped = [], False
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            skipped = True
+            continue
+        aliases = {call[key] for key in ('id', 'call_id') if isinstance(call.get(key), str) and call[key]}
+        if not aliases:
+            skipped = True
+            continue
+        function = call.get('function')
+        name = function.get('name') if isinstance(function, dict) else None
+        path = None
+        if not isinstance(name, str) or not name or call.get('type') != 'function':
+            skipped = True
+            name = None
+        elif name == 'read_file':
+            try:
+                path = hermes_read_path(function.get('arguments'), cwd, roots)
+            except ValueError:
+                skipped = True
+                name = None
+            if path is not None:
+                paths.append(path)
+        for alias in aliases:
+            if alias in pending:
+                pending[alias] = None
+                skipped = True
+            else:
+                pending[alias] = ((row_id, index), name, path)
+    return paths, skipped
+
+
+def hermes_session(rows, cwd, roots, counts, unsuggested, named):
+    if not isinstance(cwd, str) or cwd != cwd.strip() or not ABSOLUTE.match(slash(cwd)) or cwd.startswith('~'):
+        cwd = None
+    pending, completed = {}, set()
+    injected = set()
+    waiting_attempt, waiting_open = collections.Counter(), collections.Counter()
+    has_context = False
+    for _, _, _, row_id, role, content, api_content, tool_calls, tool_name, tool_call_id in rows:
+        if role == 'user':
+            pending.clear()
+            completed.clear()
+            try:
+                paths = hermes_sources(content, api_content)
+            except (ValueError, RecursionError):
+                counts['skipped'] += 1
+                continue
+            if paths is not None:
+                has_context = True
+                counts['suggested'] += len(paths)
+                injected.update(paths)
+                waiting_attempt.update(paths)
+                waiting_open.update(paths)
+                if named is not None:
+                    for path in paths:
+                        named[path]['suggested'] += 1
+        elif role == 'assistant' and tool_calls is not None:
+            paths, skipped = hermes_index_calls(tool_calls, row_id, cwd, roots, pending)
+            counts['skipped'] += skipped
+            counts['read_file_attempts'] += len(paths)
+            counts['unverified_read_file_attempts'] += len(paths)
+            for path in paths:
+                matched = waiting_attempt.pop(path, 0)
+                counts['attempted_read_file'] += matched
+                if named is not None and matched:
+                    named[path]['attempted_read_file'] += matched
+        elif role == 'tool' and tool_name == 'read_file':
+            match = pending.get(tool_call_id) if isinstance(tool_call_id, str) else None
+            if match is None or match[1] != 'read_file' or match[0] in completed:
+                counts['skipped'] += 1
+                continue
+            call, _, path = match
+            completed.add(call)
+            if path is None:
+                continue
+            result = hermes_read_result(content)
+            if result is None:
+                counts['skipped'] += 1
+                continue
+            counts['unverified_read_file_attempts'] -= 1
+            if result:
+                matched = waiting_open.pop(path, 0)
+                counts['opened_read_file'] += matched
+                counts['vault_note_opens'] += 1
+                if has_context and path not in injected:
+                    unsuggested[path] += 1
+                if named is not None and matched:
+                    named[path]['opened_read_file'] += matched
+        elif role not in ('assistant', 'system', 'session_meta', 'tool') or (
+                role == 'tool' and (not isinstance(tool_name, str) or not tool_name)):
+            counts['skipped'] += 1
+
+
+def hermes_summary(counts, unsuggested):
+    return {**{key: counts[key] for key in HERMES_COUNTS},
+            'rate_read_file': rate(counts['opened_read_file'], counts['suggested']),
+            'rate_read_file_attempt': rate(counts['attempted_read_file'], counts['suggested']),
+            'unsuggested_opened': {'opens': sum(unsuggested.values()), 'distinct_notes': len(unsuggested)}}
+
+
+def hermes_counts(db, roots, names):
+    by_source = collections.defaultdict(collections.Counter)
+    unsuggested_by_source = collections.defaultdict(collections.Counter)
+    named = collections.defaultdict(collections.Counter) if names else None
+    total, unsuggested = collections.Counter(), collections.Counter()
+    rows = db.execute('''
+        SELECT m.session_id, s.source, s.cwd, m.id, m.role,
+               CASE WHEN m.role = 'user' OR (m.role = 'tool' AND m.tool_name = 'read_file') THEN m.content END,
+               CASE WHEN m.role = 'user' THEN m.api_content END, m.tool_calls, m.tool_name, m.tool_call_id
+        FROM messages AS m LEFT JOIN sessions AS s ON s.id = m.session_id
+        ORDER BY m.session_id, m.id
+    ''')
+    for (_, source, cwd), session_rows in groupby(rows, key=lambda row: row[:3]):
+        if not isinstance(source, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', source):
+            total['skipped'] += sum(1 for _ in session_rows)
+            continue
+        hermes_session(session_rows, cwd, roots, by_source[source], unsuggested_by_source[source], named)
+    for source, counts in by_source.items():
+        total.update(counts)
+        unsuggested.update(unsuggested_by_source[source])
+
+    report = {
+        'status': 'ok',
+        'release': HERMES_RELEASE,
+        'schema_version': HERMES_SCHEMA_VERSION,
+        **hermes_summary(total, unsuggested),
+        'by_source': {source: hermes_summary(counts, unsuggested_by_source[source])
+                      for source, counts in sorted(by_source.items())},
+    }
+    if names:
+        report['names'] = {
+            'suggested': [{'source': path, **{key: counts[key] for key in HERMES_COUNTS[:3]}}
+                          for path, counts in sorted(named.items())],
+            'unsuggested_opened': [{'source': path, 'opens': count} for path, count in sorted(unsuggested.items())],
+        }
+    return report
+
+
+def read_hermes(state, roots, names):
+    """Read a schema-33 snapshot without opening through Hermes' writable runtime."""
+    from contextlib import closing
+    import sqlite3
+
+    def unsupported(reason):
+        return {'status': 'unsupported', 'reason': reason}
+
+    try:
+        state = state.absolute()
+        uri = state.as_uri()
+        if not uri.startswith('file:///') or uri.startswith('file:////'):
+            return unsupported('Hermes için yerel bir dosya yolu gerekli')
+        # A mode=ro SQLite connection can still create WAL sidecars in a writable
+        # directory. When the database uses WAL, require the live pair to exist.
+        with state.open('rb') as handle:
+            header = handle.read(20)
+        if header[:16] == b'SQLite format 3\x00' and 2 in header[18:20]:
+            if not all(state.with_name(state.name + suffix).is_file() for suffix in ('-wal', '-shm')):
+                return unsupported('WAL kipindeki veritabanının -wal ve -shm dosyaları gerekli')
+
+        with closing(sqlite3.connect(uri + '?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute('BEGIN')
+            tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+            for table, required in HERMES_COLUMNS.items():
+                if table not in tables:
+                    return unsupported(f'{table} tablosu eksik')
+                columns = {column[1] for column in db.execute(f'PRAGMA table_info({table})')}
+                missing = sorted(required - columns)
+                if missing:
+                    return unsupported('Gerekli sütun eksik (' + ', '.join(f'{table}.{c}' for c in missing) + ')')
+                if table == 'schema_version':
+                    versions = db.execute('SELECT version FROM schema_version').fetchmany(2)
+                    if versions != [(HERMES_SCHEMA_VERSION,)] or type(versions[0][0]) is not int:
+                        return unsupported(f'schema_version için tek bir {HERMES_SCHEMA_VERSION} değeri gerekli')
+            return hermes_counts(db, roots, names)
+    except (OSError, ValueError, sqlite3.Error):
+        return unsupported('Hermes state.db salt okunur olarak açılamadı veya okunamadı')
+
+
 def percent(value):
     return '-' if value is None else f'%{value * 100:.1f}'.replace('.', ',')
 
@@ -557,6 +827,26 @@ def human(report):
                          f"kabuk {item['opened_with_shell']} / note-read girişimi {item['attempted_note_read']}")
         for item in scope.get('names', {}).get('unsuggested_opened', []):
             lines.append(f"    önerilmeden {item['source']}: Read {item['opens_read_grep']} / kabuk {item['opens_with_shell']}")
+    if 'hermes' in report:
+        data = report['hermes']
+        lines += ['', '[Hermes]']
+        if data['status'] == 'unsupported':
+            lines.append(f"  desteklenmiyor ({data['reason']})")
+        else:
+            lines.append(f"  {data['release']} | şema {data['schema_version']}")
+            for source, counts in [('Toplam', data), *data['by_source'].items()]:
+                rev = counts['unsuggested_opened']
+                lines.append(f"  {source} | öneri {counts['suggested']} | açılan öneri {counts['opened_read_file']} "
+                             f"({percent(counts['rate_read_file'])}) | girişim yapılan öneri "
+                             f"{counts['attempted_read_file']} ({percent(counts['rate_read_file_attempt'])})")
+                lines.append(f"    Toplam not açılışı {counts['vault_note_opens']} | önerilmeden {rev['opens']} "
+                             f"açılış / {rev['distinct_notes']} not | toplam girişim {counts['read_file_attempts']} | "
+                             f"sonucu doğrulanamayan {counts['unverified_read_file_attempts']} | atlanan {counts['skipped']}")
+            for item in data.get('names', {}).get('suggested', []):
+                lines.append(f"    {item['source']} | öneri {item['suggested']} | açılan {item['opened_read_file']} "
+                             f"| girişim yapılan {item['attempted_read_file']}")
+            for item in data.get('names', {}).get('unsuggested_opened', []):
+                lines.append(f"    {item['source']} | önerilmeden {item['opens']} açılış")
     return '\n'.join(lines)
 
 
@@ -568,12 +858,15 @@ def main(argv=None):
     parser.add_argument('--days', type=int, default=14, help='only transcripts modified in the last N days (0: all)')
     parser.add_argument('--names', action='store_true', help='also list note paths (private; off by default)')
     parser.add_argument('--human', action='store_true', help='readable table instead of JSON')
+    parser.add_argument('--hermes-state', type=Path, help='also read a local Hermes state.db')
     args = parser.parse_args(argv)
     if args.days < 0:
         parser.error('--days must be >= 0')
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
     report = build(args.vault, args.projects_dir, args.days, args.names)
+    if args.hermes_state is not None:
+        report['hermes'] = read_hermes(args.hermes_state, Roots(args.vault), args.names)
     print(human(report) if args.human else json.dumps(report, ensure_ascii=False, indent=2))
 
 

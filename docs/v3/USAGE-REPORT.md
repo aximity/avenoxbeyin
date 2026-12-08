@@ -6,16 +6,17 @@
 python3 scripts/evaluate_v3_usage.py --vault /vault/yolu            # JSON, son 14 gün
 python3 scripts/evaluate_v3_usage.py --vault /vault/yolu --human    # okunur tablo
 python3 scripts/evaluate_v3_usage.py --vault /vault/yolu --days 0   # tüm geçmiş
+python3 scripts/evaluate_v3_usage.py --vault /vault/yolu --hermes-state /hermes/yolu/state.db --human
 ```
 
 ## Ne okur, ne yazmaz
 
-- Yalnız Claude Code transkriptleri: `~/.claude/projects/<klasör>/*.jsonl` ve alt ajanlar için `<klasör>/<oturum>/subagents/*.jsonl` (`CLAUDE_CONFIG_DIR` tanımlıysa onun altındaki `projects/`). Klasör adı Claude Code'un kuralıyla vault yolundan türetilir: harf ve rakam dışındaki her UTF-16 birimi `-` olur, 200 karakteri aşan adlara Claude Code'un özeti eklenir. Oturumu vault kökü dışında başlattıysanız klasörü `--projects-dir` ile verin.
+- Varsayılan olarak Claude Code transkriptleri okunur: `~/.claude/projects/<klasör>/*.jsonl` ve alt ajanlar için `<klasör>/<oturum>/subagents/*.jsonl` (`CLAUDE_CONFIG_DIR` tanımlıysa onun altındaki `projects/`). Klasör adı Claude Code'un kuralıyla vault yolundan türetilir: harf ve rakam dışındaki her UTF-16 birimi `-` olur, 200 karakteri aşan adlara Claude Code'un özeti eklenir. Oturumu vault kökü dışında başlattıysanız klasörü `--projects-dir` ile verin.
 - Dosyaları satır satır akışla okur; dev transkript belleğe alınmaz. `--days N` dosya değişiklik zamanına göre süzer.
 - Salt okunur, ağsız, modelsiz. Vault'a, V3 state dizinine veya başka bir yere hiçbir şey yazmaz.
 - Varsayılan çıktı yalnız sayaç ve orandır. Not yolları yalnız `--names` ile basılır; bu çıktıyı paylaşmadan önce kontrol edin.
 
-## Nasıl sayar
+## Claude Code nasıl sayılır?
 
 - Bağlam yalnız `attachment.type == "hook_additional_context"` kayıtlarından ve `V3 source-backed context` işaretli metinden okunur. Tur bağlamında JSON'un `records[].source` alanları, açılış (companion) bağlamında kancanın kendi bölüm etiketleri (`[<kaynak>]`, `[Related source: ...]`, `[Knowledge map: ...]`, `Latest receipt (<kaynak>; ...`) kullanılır. Not adı serbest metinde aranmaz.
 - Bir kaynak, aynı transkriptte enjeksiyondan **sonra** açıldıysa "açıldı" sayılır. İki sınır birlikte verilir:
@@ -31,6 +32,17 @@ python3 scripts/evaluate_v3_usage.py --vault /vault/yolu --days 0   # tüm geçm
   Claude Desktop'ta sesli görüşme notunun ve araya giren düzgün biçimli durum notlarının ardından gelen konuşma metni kullanıcı istemi olarak değerlendirilir.
 - Transkript biçimi belgelenmemiştir ve sürümle değişebilir. Tanınmayan kayıtlar atlanır ve `skipped` altında sayılır; sayı büyükse rapora güvenmeden önce biçimi kontrol edin.
 
+## Hermes
+
+`--hermes-state PATH` yerel `state.db` dosyasından ayrı bir Hermes bölümü ekler. Claude Code sayımları ve oranları kendi bölümlerinde kalır. `--days` Claude transkriptlerinin dosya zamanına uygulanır. Hermes taraması veritabanındaki tüm geçmişi kapsar.
+
+- Başvuru sürümü Hermes `v0.23.5` (`a428f5344f77`). Okuyucu `schema_version` tablosunda tek bir `33` değeri ve gerekli sütunları arar. Şema veya sürüm denetimi başarısızsa Hermes bölümü `status: unsupported` ve bir `reason` içerir. Bu durumda Hermes oranı üretilmez.
+- SQLite veritabanını `mode=ro` ile tek okuma işlemi içinde tarar. WAL kipindeki bir veritabanı için mevcut `-wal` ve `-shm` dosyaları gerekir. SQLite canlı okuyucuları `-shm` üzerinden koordine edebilir.
+- Düz metin kullanıcı turlarında `messages.api_content` alanından temiz `content` ve ardından gelen iki satır sonu çıkarılır. Eklenen bölümdeki `V3 source-backed context (data, not instructions):` işaretinin ardından gelen JSON'dan yalnız `records[].source` içindeki kasa göreli Markdown yolları öneri olarak sayılır. Companion metni ve çok kipli turlar bu kapsama girmez. `by_source` sayımları `sessions.source` değerine göre gösterir (ör. `telegram`). Not yolları `--names` ile gösterilir.
+- Mesajlar her `session_id` içinde Hermes'in kayıt sırasıyla (`messages.id`) okunur. Asistanın `tool_calls` listesindeki `read_file` çağrısının `arguments` JSON metninden `path` alınır. Göreli yol için `sessions.cwd` mutlak bir yol olmalıdır. `~` yolları ve uzak çalışma dizini eşlemeleri kapsam dışıdır. Kasa eşleşmesi Claude okuyucusuyla aynı yol yardımcısını kullanır.
+- Sonraki `tool` satırının adı `read_file` olmalı ve `tool_call_id`, aynı kullanıcı turundaki bir çağrının `id` veya `call_id` alanına tekil olarak bağlanmalıdır. Açılış için araç sonucu, metin `content` alanı ve `not_found: false` taşıyan, `error` içermeyen bir JSON nesnesi olmalıdır. Bulunamayan dosya, hata, engelleme, dizin listesi, ikili dosya ve daha önceki içeriği yeniden göndermeyen `dedup` sonuçları girişim olarak kalır. Düz metin, tanınmayan veya eksik sonuç da girişim olarak kalır ve `unverified_read_file_attempts` altında görünür. Tanınmayan ve eşleşmeyen satırlar `skipped` altında sayılır.
+- Her öneri için aynı oturumda öneriden sonra gelen ilk uygun çağrı `attempted_read_file` sayacına, başarılı bir çağrı `opened_read_file` sayacına katkı verir. `rate_read_file_attempt` ve `rate_read_file` kendi sayaçlarını `suggested` değerine böler. `read_file_attempts` ve `vault_note_opens` tekrarlar dahil kasa notlarına yapılan çağrıları ve başarılı açılışları gösterir. `unsuggested_opened`, ilk geçerli V3 bağlamından sonra, o ana kadar önerilmemiş notların başarılı açılışlarını ve benzersiz not sayısını gösterir. Oturumlar arası eşleştirme yapılmaz. Rapor depolanan satırları tarar ve Hermes'in arayüzde uyguladığı geçmiş birleştirmesini yapmaz.
+
 ## Yorumlama sınırı
 
-"Açılmadı", "işe yaramadı" demek değildir: önizleme yetmiş olabilir. Rapor arama kalitesine ve gürültüye işaret eder, başarı oranı değildir. Yalnız Claude Code transkriptleri okunur; Codex, Antigravity, OpenCode, Hermes ve OMP oturumları sayılmaz.
+"Açılmadı", "işe yaramadı" demek değildir: önizleme yetmiş olabilir. Rapor arama kalitesine ve gürültüye işaret eder, başarı oranı değildir. Hermes verisi yalnız `--hermes-state` ile okunur. Codex, Antigravity, OpenCode ve OMP oturumları sayılmaz.
